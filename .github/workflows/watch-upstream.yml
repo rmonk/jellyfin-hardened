@@ -1,0 +1,61 @@
+name: Watch upstream releases
+
+on:
+  schedule:
+    - cron: '37 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Open PR for a new official Jellyfin image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current="$(tr -d '[:space:]' < UPSTREAM_VERSION)"
+          # The official image (docker.io/jellyfin/jellyfin) is pushed when a release is built;
+          # follow its plain version tags (12.4, 12.4.1), not the per-arch/timestamped ones.
+          token="$(curl -fsS 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:jellyfin/jellyfin:pull' | jq -r .token)"
+          latest="$(curl -fsS -H "Authorization: Bearer $token" 'https://registry-1.docker.io/v2/jellyfin/jellyfin/tags/list?n=10000' \
+            | jq -r '.tags[]' | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1)"
+          echo "current=$current latest=$latest"
+          [ -n "$latest" ] || { echo "no version tags found"; exit 1; }
+          [ "$current" != "$latest" ] || { echo "up to date"; exit 0; }
+          # prepare.sh needs the matching source tag too.
+          git ls-remote --exit-code --tags https://github.com/jellyfin/jellyfin.git "refs/tags/v$latest" >/dev/null \
+            || { echo "image $latest has no source tag v$latest yet"; exit 0; }
+
+          branch="upstream/$latest"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            # Any PR, open or closed, means this version was already handled (a closed one was
+            # turned down on purpose). No PR means an earlier run pushed and then failed: finish it.
+            pr="$(gh pr list --head "$branch" --state all --json number --jq '.[0].number')"
+            if [ -n "$pr" ]; then
+              echo "branch $branch already has PR #$pr"; exit 0
+            fi
+            echo "branch $branch exists without a PR; opening one"
+          else
+            git config user.name  "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            echo "$latest" > UPSTREAM_VERSION
+            git commit -am "Bump upstream jellyfin to $latest"
+            git push origin "$branch"
+          fi
+
+          gh pr create --base main --head "$branch" \
+            --title "Bump upstream jellyfin to $latest" \
+            --body "Upstream release notes: https://github.com/jellyfin/jellyfin/releases/tag/v$latest
+
+          The build workflow has been dispatched on this branch (PRs opened with GITHUB_TOKEN do not trigger it on their own). If the build fails on an anchor, upstream changed how it builds its image (jellyfin-packaging): review overlay/Dockerfile and scripts/prepare.sh. Jellyfin migrates its database on first start, so read the release notes before merging a new minor or major version. Merging publishes \`$latest-hardened\` and \`latest-hardened\`."
+
+          # Events from GITHUB_TOKEN don't start workflows, but workflow_dispatch does.
+          gh workflow run build.yml --ref "$branch"
